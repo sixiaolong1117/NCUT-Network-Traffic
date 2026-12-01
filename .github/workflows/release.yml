@@ -33,7 +33,9 @@ permissions:
 jobs:
   build:
     name: 构建 macOS App
-    runs-on: macos-latest
+    # 项目用 Xcode 27.2 创建（新格式 project.xcproj、SDK 27.2），
+    # macos-latest 还是 macOS 26 + Xcode 26，打不开工程，须用 xcode-27 镜像
+    runs-on: xcode-27
     timeout-minutes: 20
     steps:
       - name: 检出代码
