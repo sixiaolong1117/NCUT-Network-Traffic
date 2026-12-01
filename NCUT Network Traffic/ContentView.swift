@@ -1,15 +1,21 @@
 import SwiftUI
 import AppKit
-import Combine
-
-private final class ExpandedMonths: ObservableObject {
-    @Published var ids = Set<String>()
-}
 
 struct ContentView: View {
     @EnvironmentObject var store: TrafficStore
     var onContentSizeChange: () -> Void = {}
-    @StateObject private var expandedMonths = ExpandedMonths()
+    /// 展开的月份：Set<String> 本身就是值语义，@State 足够，不必再包 ObservableObject。
+    @State private var expandedMonths = Set<String>()
+
+    private enum Layout {
+        static let panelWidth: CGFloat = 270
+        static let barMaxHeight: CGFloat = 56
+        static let barMinHeight: CGFloat = 3
+        static let chartHeight: CGFloat = 84
+        static let historyMaxHeight: CGFloat = 220
+    }
+
+    private static let posix = Locale(identifier: "en_US_POSIX")
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -22,8 +28,8 @@ struct ContentView: View {
             buttons
         }
         .padding(14)
-        .frame(width: 270)
-        .task { store.start() }
+        .frame(width: Layout.panelWidth)
+        // 注意：自举只由 AppDelegate.store.start() 负责，这里不再调 start()。
     }
 
     @ViewBuilder
@@ -53,9 +59,17 @@ struct ContentView: View {
             }
         }
         if let t = store.lastUpdated {
-            Text("更新于 \(t.formatted(date: .omitted, time: .shortened))")
+            Text(updatedText(t))
                 .font(.caption2).foregroundStyle(.tertiary)
         }
+    }
+
+    /// 当天只显示时间，跨天带上日期，避免“更新于 14:30”跨天后误导。
+    private func updatedText(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) {
+            return "更新于 \(date.formatted(date: .omitted, time: .shortened))"
+        }
+        return "更新于 \(date.formatted(date: .numeric, time: .shortened))"
     }
 
     @ViewBuilder
@@ -95,19 +109,22 @@ struct ContentView: View {
                             Text(dayLabel(d.date)).font(.system(size: 8)).foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("\(dayLabel(d.date))用量\(accessibilityUsage(d))")
                     }
                 }
-                .frame(height: 84)
+                .frame(height: Layout.chartHeight)
                 // ponytail: 历史不限制天数，必须封在滚动区里，否则几年后弹窗被撑出屏幕。
                 ScrollView {
-                    ForEach(store.daily.monthlyGroups(), id: \.monthID) { g in
+                    let groups = store.daily.monthlyGroups()
+                    ForEach(groups, id: \.monthID) { g in
                         DisclosureGroup(
                             "\(monthTitle(g.monthID)) · 共用 \(ByteFormat.detail(g.days.compactMap(\.usedBytes).reduce(0, +)))",
                             isExpanded: Binding(
-                                get: { expandedMonths.ids.contains(g.monthID) },
+                                get: { expandedMonths.contains(g.monthID) },
                                 set: { isExpanded in
-                                    if isExpanded { expandedMonths.ids.insert(g.monthID) }
-                                    else { expandedMonths.ids.remove(g.monthID) }
+                                    if isExpanded { expandedMonths.insert(g.monthID) }
+                                    else { expandedMonths.remove(g.monthID) }
                                     DispatchQueue.main.async { onContentSizeChange() }
                                 }
                             )
@@ -118,14 +135,22 @@ struct ContentView: View {
                                     Spacer()
                                     Text(rowUsage(d)).font(.caption)
                                 }
+                                .accessibilityElement(children: .combine)
+                                .accessibilityLabel("\(rowLabel(d))用量\(rowUsage(d))")
                             }
                         }
                         .font(.caption)
                     }
                 }
-                .frame(maxHeight: 220)
+                .frame(maxHeight: Layout.historyMaxHeight)
             }
         }
+    }
+
+    private func accessibilityUsage(_ d: DayUsage) -> String {
+        guard let v = d.usedBytes else { return d.isMonthlyReset ? "重置" : "未知" }
+        if d.isReset { return "充值" }
+        return ByteFormat.detail(v)
     }
 
     private func shortUsage(_ d: DayUsage?) -> String {
@@ -145,12 +170,12 @@ struct ContentView: View {
     private func shortBytes(_ bytes: Int64) -> String {
         let g = Double(bytes) / 1024 / 1024 / 1024
         if g >= 1 { return ByteFormat.menu(bytes) }
-        return String(format: "%.0fM", Double(bytes) / 1024 / 1024)
+        return String(format: "%.0fM", locale: Self.posix, Double(bytes) / 1024 / 1024)
     }
 
     private func barHeight(_ bytes: Int64?, maxBytes: Int64) -> CGFloat {
-        guard let bytes, bytes > 0 else { return 3 }
-        return Swift.max(3, 56 * CGFloat(Double(bytes) / Double(maxBytes)))
+        guard let bytes, bytes > 0 else { return Layout.barMinHeight }
+        return Swift.max(Layout.barMinHeight, Layout.barMaxHeight * CGFloat(Double(bytes) / Double(maxBytes)))
     }
 
     private func dayLabel(_ date: Date) -> String {
@@ -184,16 +209,22 @@ struct ContentView: View {
                 .disabled(store.isRefreshing)
                 .buttonStyle(.link)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             Button("打开校园网登录页") {
-                if let url = URL(string: "http://10.0.31.130/srun_portal_pc?ac_id=1&theme=pro") {
+                if let url = PortalConfig.loginURL {
                     NSWorkspace.shared.open(url)
                 }
             }
             .buttonStyle(.link)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
             Button("退出") { NSApplication.shared.terminate(nil) }
                 .buttonStyle(.link)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
         }
         .font(.callout)
     }

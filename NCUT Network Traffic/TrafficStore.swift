@@ -1,6 +1,9 @@
 import Foundation
 import Combine
 import AppKit
+import os
+
+private let trafficLog = Logger(subsystem: "sixiaolong.NCUT-Network-Traffic", category: "traffic")
 
 @MainActor
 final class TrafficStore: ObservableObject {
@@ -12,21 +15,32 @@ final class TrafficStore: ObservableObject {
         case offline(String)
     }
 
+    /// 轮询间隔：5 分钟，对 portal 负载可忽略。
+    private static let pollInterval: Duration = .seconds(300)
+
     @Published var status: Status = .unknown
     @Published var info: TrafficInfo?
     @Published var lastUpdated: Date?
     @Published var isRefreshing = false
     let daily = DailyUsageStore()
 
-    private var timer: Timer?
+    private var pollTask: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
     private var bag = Set<AnyCancellable>()
 
     init() {
         // ponytail: 嵌套 ObservableObject 不会自动刷新父视图，转发一次。
         daily.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
-        // ponytail: 自举，开机即查，不依赖 MenuBarExtra 弹窗是否点开过。
-        Task { @MainActor [weak self] in self?.start() }
+        // 注意：自举只由 AppDelegate.store.start() 触发一次，
+        // ContentView 不再直接调 start()，避免多入口重复刷新。
+    }
+
+    deinit {
+        // App 生命周期单例，正常走不到；为完整性取消轮询与监听。
+        pollTask?.cancel()
+        if let wakeObserver {
+            NotificationCenter.default.removeObserver(wakeObserver)
+        }
     }
 
     var menuTitle: String {
@@ -51,12 +65,15 @@ final class TrafficStore: ObservableObject {
     }
 
     func start() {
-        // ponytail: init 自举 + delegate + content.task 都会调，防重入，只建一次。
-        guard timer == nil else { return }
+        // ponytail: 防重入，只建一次轮询任务。
+        guard pollTask == nil else { return }
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-            guard let store = self else { return }
-            Task { @MainActor in store.refresh() }
+        pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: TrafficStore.pollInterval)
+                guard !Task.isCancelled else { break }
+                self?.refresh()
+            }
         }
         if wakeObserver == nil {
             wakeObserver = NotificationCenter.default.addObserver(
@@ -68,37 +85,44 @@ final class TrafficStore: ObservableObject {
         }
     }
 
+    func stop() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
     func refresh() {
         guard !isRefreshing else { return }
         isRefreshing = true
         if info == nil, status == .unknown { status = .loading }
         Task { @MainActor in
+            defer { isRefreshing = false }
             do {
                 let r = try await SRunClient.fetch()
+                // 刷新期间若被 stop/重置，不再覆盖状态。
+                guard !Task.isCancelled else { return }
                 info = r
                 lastUpdated = r.fetchedAt
                 status = .ok
                 daily.record(totalRemainBytes: r.totalRemainBytes, at: r.fetchedAt)
                 #if DEBUG
-                print("[NCUT] ok totalRemain=\(r.totalRemainBytes) used=\(r.usedBytes)")
+                trafficLog.debug("ok totalRemain=\(r.totalRemainBytes) used=\(r.usedBytes)")
                 #endif
             } catch let e as SRunError {
                 switch e {
                 case .notOnline(let msg):
                     status = .notLoggedIn(msg.isEmpty ? "未登录" : msg)
-                case .badResponse, .network:
+                case .badResponse, .network, .httpStatus:
                     status = .offline(e.localizedDescription)
                 }
                 #if DEBUG
-                print("[NCUT] fail: \(e.localizedDescription)")
+                trafficLog.debug("fail: \(e.localizedDescription)")
                 #endif
             } catch {
-                status = info != nil ? .offline(error.localizedDescription) : .offline(error.localizedDescription)
+                status = .offline(error.localizedDescription)
                 #if DEBUG
-                print("[NCUT] fail: \(error.localizedDescription)")
+                trafficLog.debug("fail: \(error.localizedDescription)")
                 #endif
             }
-            isRefreshing = false
         }
     }
 }
