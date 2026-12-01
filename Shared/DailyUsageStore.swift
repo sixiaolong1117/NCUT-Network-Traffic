@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+import os
+
+private let dailyLog = Logger(subsystem: "sixiaolong.NCUT-Network-Traffic", category: "daily")
 
 /// 按日统计：保存官网总剩余流量快照，用「前一日末次 - 当日末次」算用量。
 /// 不碰本机网卡计数，多设备共享账号算的是账号总量。
@@ -40,13 +43,20 @@ struct DayUsage: Identifiable {
 final class DailyUsageStore: ObservableObject {
     @Published private(set) var snapshots: [String: DaySnapshot] = [:]
 
+    /// 写盘串行队列：内存更新仍在 MainActor 同步做，JSON 编码 + 文件写入扔后台，
+    /// 避免每 5 分钟一次的同步 IO 掉帧。
+    private static let ioQueue = DispatchQueue(label: "sixiaolong.NCUT-Network-Traffic.daily-io", qos: .utility)
+
     // ponytail: 不缓存 Calendar，改系统时区后下次调用即按新时区切天。
     private var calendar: Calendar { .current }
 
     init() {
         snapshots = Self.load()
         #if DEBUG
-        Self.selfCheck()
+        let failures = Self.runSelfCheck()
+        if !failures.isEmpty {
+            dailyLog.error("selfCheck 失败: \(failures.joined(separator: "; "))")
+        }
         #endif
     }
 
@@ -66,7 +76,7 @@ final class DailyUsageStore: ObservableObject {
             snapshots[id] = DaySnapshot(lastRemain: totalRemainBytes, includesPackage: true,
                                         firstRemain: totalRemainBytes, samples: 1)
         }
-        Self.save(snapshots)
+        Self.saveAsync(snapshots)
     }
 
     // MARK: - query
@@ -74,7 +84,8 @@ final class DailyUsageStore: ObservableObject {
     /// 某日用量 = 前一个有快照日的末次 - 当日末次
     func usage(for dayID: String) -> DayUsage? {
         guard let cur = snapshots[dayID] else { return nil }
-        let prevID = snapshots.keys.filter { $0 < dayID }.max()
+        let sorted = snapshots.keys.sorted()
+        let prevID = Self.previousID(before: dayID, in: sorted)
         return Self.makeUsage(dayID: dayID, curRemain: cur.lastRemain, curFirstRemain: cur.firstRemain,
                               samples: cur.samples ?? 1,
                              prevID: prevID, prevRemain: cur.previousRemain(from: prevID.flatMap { snapshots[$0] }),
@@ -88,7 +99,8 @@ final class DailyUsageStore: ObservableObject {
     /// 4. 首日：prev=nil → 用量 nil（无基线）；
     /// 5. 跨月：上月基线作废，改用当日首快照(≈新配额)：first=80, cur=79 → 用量 1，
     ///    isMonthlyReset=true；单快照（samples<2）仍算不出，用量 nil。
-    static func makeUsage(dayID: String, curRemain: Int64, curFirstRemain: Int64? = nil, samples: Int = 1, prevID: String?, prevRemain: Int64?, calendar: Calendar = .current) -> DayUsage? {
+    /// 纯函数，特意 nonisolated：不碰任何 Actor 状态，可在单测/后台任意调用。
+    nonisolated static func makeUsage(dayID: String, curRemain: Int64, curFirstRemain: Int64? = nil, samples: Int = 1, prevID: String?, prevRemain: Int64?, calendar: Calendar = .current) -> DayUsage? {
         guard let date = Self.date(dayID, calendar: calendar) else { return nil }
         guard let prevID, let prev = prevRemain,
               let prevDate = Self.date(prevID, calendar: calendar)
@@ -117,15 +129,41 @@ final class DailyUsageStore: ObservableObject {
         return DayUsage(dayID: dayID, date: date, usedBytes: diff, isEstimate: gap > 1, isReset: false, isMonthlyReset: false, resetGainBytes: 0)
     }
 
+    /// 有序数组里找严格小于 dayID 的最大元素（二分，O(log n)）。
+    /// 调用方保证 ids 已排序；dayID 格式为 yyyy-MM-dd，字典序即时间序。
+    /// nonisolated：纯函数，方便单测与后台调用。
+    nonisolated static func previousID(before dayID: String, in sortedIDs: [String]) -> String? {
+        var lo = 0
+        var hi = sortedIDs.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sortedIDs[mid] < dayID {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let idx = lo - 1
+        guard idx >= 0 else { return nil }
+        return sortedIDs[idx]
+    }
+
     /// 含今天在内的最近 n 天（左老右新），无快照的天用量为 nil
     func recentDays(_ n: Int = 7, endingAt date: Date = Date()) -> [DayUsage] {
+        let sorted = snapshots.keys.sorted()
         let start = calendar.startOfDay(for: date)
         return (0..<n).compactMap { offset in
             let d = calendar.date(byAdding: .day, value: -(n - 1 - offset), to: start)
             guard let d else { return nil }
             let id = Self.dayID(d, calendar: calendar)
             // 有快照就走 usage()，无快照占位（图表断档）
-            if snapshots[id] != nil { return usage(for: id) }
+            if let cur = snapshots[id] {
+                let prevID = Self.previousID(before: id, in: sorted)
+                return Self.makeUsage(dayID: id, curRemain: cur.lastRemain, curFirstRemain: cur.firstRemain,
+                                      samples: cur.samples ?? 1, prevID: prevID,
+                                      prevRemain: cur.previousRemain(from: prevID.flatMap { snapshots[$0] }),
+                                      calendar: calendar)
+            }
             return DayUsage(dayID: id, date: d, usedBytes: nil, isEstimate: false, isReset: false, isMonthlyReset: false, resetGainBytes: 0)
         }
     }
@@ -157,38 +195,64 @@ final class DailyUsageStore: ObservableObject {
 
     // MARK: - dayID
 
+    nonisolated static func isValidDayID(_ dayID: String) -> Bool {
+        date(dayID) != nil
+    }
+
     #if DEBUG
-    /// 分支启动即验算，release 零成本。覆盖：正常 / 缺天估算 / 月内充值 / 首日无基线 / 跨月单快照 / 跨月日内 / 跨月零用 / 跨月叠充值。
-    static func selfCheck() {
+    /// 启动即验算，release 零成本。返回失败用例描述（空 = 全过）。
+    /// 覆盖：正常 / 缺天估算 / 月内充值 / 首日无基线 / 跨月单快照 / 跨月日内 / 跨月零用 / 跨月叠充值。
+    /// 同一份断言见 NCUTNetworkTrafficTests，便于 CI 单测；此处保留轻量自检兜底。
+    @discardableResult
+    nonisolated static func runSelfCheck() -> [String] {
+        var failures: [String] = []
+        func check(_ name: String, _ cond: @autoclosure () -> Bool) {
+            if !cond() { failures.append(name) }
+        }
         let G: Int64 = 1024 * 1024 * 1024
         let ok = makeUsage(dayID: "2026-11-02", curRemain: 48 * G, prevID: "2026-11-01", prevRemain: 50 * G)
-        assert(ok?.usedBytes == 2 * G && ok?.isEstimate == false && ok?.isReset == false && ok?.isMonthlyReset == false)
+        check("正常", ok?.usedBytes == 2 * G && ok?.isEstimate == false && ok?.isReset == false && ok?.isMonthlyReset == false)
         let gap = makeUsage(dayID: "2026-11-04", curRemain: 44 * G, prevID: "2026-11-01", prevRemain: 50 * G)
-        assert(gap?.usedBytes == 6 * G && gap?.isEstimate == true && gap?.isMonthlyReset == false)
+        check("缺天估算", gap?.usedBytes == 6 * G && gap?.isEstimate == true && gap?.isMonthlyReset == false)
         let reset = makeUsage(dayID: "2026-11-02", curRemain: 60 * G, prevID: "2026-11-01", prevRemain: 10 * G)
-        assert(reset?.usedBytes == 0 && reset?.isReset == true && reset?.isMonthlyReset == false && reset?.resetGainBytes == 50 * G)
+        check("月内充值", reset?.usedBytes == 0 && reset?.isReset == true && reset?.isMonthlyReset == false && reset?.resetGainBytes == 50 * G)
         let first = makeUsage(dayID: "2026-11-01", curRemain: 50 * G, prevID: nil, prevRemain: nil)
-        assert(first?.usedBytes == nil && first?.isMonthlyReset == false)
+        check("首日无基线", first?.usedBytes == nil && first?.isMonthlyReset == false)
         let crossSingle = makeUsage(dayID: "2026-12-01", curRemain: 79 * G, prevID: "2026-11-30", prevRemain: 20 * G)
-        assert(crossSingle?.usedBytes == nil && crossSingle?.isReset == false && crossSingle?.isMonthlyReset == true)
+        check("跨月单快照", crossSingle?.usedBytes == nil && crossSingle?.isReset == false && crossSingle?.isMonthlyReset == true)
         let crossDay = makeUsage(dayID: "2026-12-01", curRemain: 79 * G, curFirstRemain: 80 * G, samples: 12, prevID: "2026-11-30", prevRemain: 20 * G)
-        assert(crossDay?.usedBytes == 1 * G && crossDay?.isReset == false && crossDay?.isMonthlyReset == true)
+        check("跨月日内", crossDay?.usedBytes == 1 * G && crossDay?.isReset == false && crossDay?.isMonthlyReset == true)
         let crossZero = makeUsage(dayID: "2026-12-01", curRemain: 80 * G, curFirstRemain: 80 * G, samples: 5, prevID: "2026-11-30", prevRemain: 20 * G)
-        assert(crossZero?.usedBytes == 0 && crossZero?.isReset == false && crossZero?.isMonthlyReset == true)
+        check("跨月零用", crossZero?.usedBytes == 0 && crossZero?.isReset == false && crossZero?.isMonthlyReset == true)
         let crossRecharge = makeUsage(dayID: "2026-12-01", curRemain: 85 * G, curFirstRemain: 79 * G, samples: 4, prevID: "2026-11-30", prevRemain: 20 * G)
-        assert(crossRecharge?.usedBytes == 0 && crossRecharge?.isReset == true && crossRecharge?.isMonthlyReset == true && crossRecharge?.resetGainBytes == 6 * G)
+        check("跨月叠充值", crossRecharge?.usedBytes == 0 && crossRecharge?.isReset == true && crossRecharge?.isMonthlyReset == true && crossRecharge?.resetGainBytes == 6 * G)
+        let prev = previousID(before: "2026-11-03", in: ["2026-11-01", "2026-11-02", "2026-11-04"])
+        check("二分前驱", prev == "2026-11-02")
+        check("非法 dayID", date("not-a-date") == nil && !isValidDayID("not-a-date"))
+        return failures
+    }
+
+    /// 兼容旧入口：历史 assert 写法保留语义，失败时在 DEBUG 报日志而非直接崩溃。
+    nonisolated static func selfCheck() {
+        let failures = runSelfCheck()
+        for f in failures {
+            dailyLog.error("selfCheck 用例失败: \(f)")
+        }
     }
     #endif
 
-    static func dayID(_ date: Date, calendar: Calendar = .current) -> String {
+    nonisolated static func dayID(_ date: Date, calendar: Calendar = .current) -> String {
         let c = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
     }
 
-    static func date(_ dayID: String, calendar: Calendar = .current) -> Date? {
+    nonisolated static func date(_ dayID: String, calendar: Calendar = .current) -> Date? {
         let p = dayID.split(separator: "-").compactMap { Int($0) }
         guard p.count == 3 else { return nil }
-        return calendar.date(from: DateComponents(year: p[0], month: p[1], day: p[2]))
+        guard let d = calendar.date(from: DateComponents(year: p[0], month: p[1], day: p[2])) else { return nil }
+        // 往返校验：防止 "2026-13-99" 这类被 Calendar 归一化成合法日期。
+        guard Self.dayID(d, calendar: calendar) == dayID else { return nil }
+        return d
     }
 
     // MARK: - persistence
@@ -201,17 +265,31 @@ final class DailyUsageStore: ObservableObject {
     private static func load() -> [String: DaySnapshot] {
         // 旧文件含 firstRemain/samples/updatedAt 等多余键：Codable 默认忽略未知键，直接兼容。
         guard let url = fileURL,
-              let data = try? Data(contentsOf: url),
-              let d = try? JSONDecoder().decode([String: DaySnapshot].self, from: data)
-        else { return [:] }
-        return d
+              let data = try? Data(contentsOf: url) else { return [:] }
+        do {
+            let d = try JSONDecoder().decode([String: DaySnapshot].self, from: data)
+            // 清洗坏 key：坏 key 不配当基线，也不配进分组。
+            return d.filter { isValidDayID($0.key) }
+        } catch {
+            // 文件损坏不再静默丢弃：改名备份，留待人肉恢复。
+            let backup = url.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
+            try? FileManager.default.moveItem(at: url, to: backup)
+            dailyLog.error("daily.json 损坏，已备份到 \(backup.lastPathComponent)，历史从空重建")
+            return [:]
+        }
     }
 
-    private static func save(_ snapshots: [String: DaySnapshot]) {
+    private static func saveAsync(_ snapshots: [String: DaySnapshot]) {
         guard let url = fileURL else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(snapshots) else { return }
-        try? data.write(to: url, options: .atomic)
-        // shortcut: 文件损坏直接丢弃重建，最多丢历史不影响主功能；数据量小（一天一条）无需限流/压缩。
+        ioQueue.async {
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let data = try JSONEncoder().encode(snapshots)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                dailyLog.error("daily.json 写盘失败: \(error.localizedDescription)")
+            }
+            // shortcut: 数据量小（一天一条）无需限流/压缩。
+        }
     }
 }

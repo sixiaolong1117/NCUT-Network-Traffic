@@ -21,6 +21,20 @@
                ReferencedContainer = "container:NCUT Network Traffic.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "4E5A6B7C8D9E0F112233445"
+               BuildableName = "NCUT Network TrafficTests.xctest"
+               BlueprintName = "NCUT Network TrafficTests"
+               ReferencedContainer = "container:NCUT Network Traffic.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
    <TestAction
@@ -39,6 +53,17 @@
          </BuildableReference>
       </MacroExpansion>
       <Testables>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "4E5A6B7C8D9E0F112233445"
+               BuildableName = "NCUT Network TrafficTests.xctest"
+               BlueprintName = "NCUT Network TrafficTests"
+               ReferencedContainer = "container:NCUT Network Traffic.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

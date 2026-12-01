@@ -69,6 +69,19 @@ jobs:
           echo "build=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           echo "解析结果： version=${VERSION} build=${GITHUB_RUN_NUMBER} tag=${TAG}"
 
+      - name: 运行单测（Debug）
+        run: |
+          xcodebuild \
+            -project "NCUT Network Traffic.xcodeproj" \
+            -scheme "NCUT Network Traffic" \
+            -configuration Debug \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
       - name: 构建 Release（CI 免签名）
         run: |
           xcodebuild \
