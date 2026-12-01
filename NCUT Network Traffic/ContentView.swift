@@ -90,7 +90,7 @@ struct ContentView: View {
                         VStack(spacing: 2) {
                             Text(topLabel(d)).font(.system(size: 8)).foregroundStyle(.secondary)
                             RoundedRectangle(cornerRadius: 2)
-                                .fill(d.isReset ? Color.orange.opacity(0.5) : Color.accentColor.opacity(d.usedBytes == nil ? 0.15 : 1))
+                                .fill((d.isReset || d.isMonthlyReset) ? Color.orange.opacity(0.5) : Color.accentColor.opacity(d.usedBytes == nil ? 0.15 : 1))
                                 .frame(height: barHeight(d.usedBytes, maxBytes: maxV))
                             Text(dayLabel(d.date)).font(.system(size: 8)).foregroundStyle(.secondary)
                         }
@@ -129,13 +129,14 @@ struct ContentView: View {
     }
 
     private func shortUsage(_ d: DayUsage?) -> String {
-        guard let d, let v = d.usedBytes else { return "—" }
+        // 重置日有日内用量就显示用量，单快照算不出才显示“重置”。
+        guard let d, let v = d.usedBytes else { return d?.isMonthlyReset == true ? "重置" : "—" }
         if d.isReset { return "充值" }
         return shortBytes(v) + (d.isEstimate ? "*" : "")
     }
 
     private func topLabel(_ d: DayUsage) -> String {
-        guard let v = d.usedBytes else { return "—" }
+        guard let v = d.usedBytes else { return d.isMonthlyReset ? "重置" : "—" }
         if d.isReset { return "充" }
         if v == 0 { return "0" }
         return shortBytes(v)
@@ -166,6 +167,7 @@ struct ContentView: View {
     private func rowLabel(_ d: DayUsage) -> String {
         var s = dayLabel(d.date)
         if d.isEstimate { s += " *估算" }
+        if d.isMonthlyReset { s += " 重置" }
         if d.isReset { s += " 充值+\(shortBytes(d.resetGainBytes))" }
         return s
     }

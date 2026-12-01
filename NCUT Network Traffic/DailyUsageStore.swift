@@ -7,6 +7,12 @@ struct DaySnapshot: Codable {
     let lastRemain: Int64
     // 旧快照缺少此字段，只记录了普通剩余流量。
     let includesPackage: Bool?
+    /// 当日首次快照：1 日配额重置后，首快照≈新配额，首-末即为重置日用量。
+    /// nil = 升级前旧数据，无日内基线。
+    let firstRemain: Int64?
+    /// 当日记录次数：区分“单快照（算不出）”和“多次快照但零用量”。
+    /// nil = 升级前旧数据，按 1 次算。
+    let samples: Int?
 
     func previousRemain(from previous: DaySnapshot?) -> Int64? {
         guard let previous, previous.includesPackage == includesPackage else { return nil }
@@ -23,6 +29,8 @@ struct DayUsage: Identifiable {
     let isEstimate: Bool
     /// remain 变大：充值/套餐重置，当天用量记 0
     let isReset: Bool
+    /// 跨月配额重置标记
+    let isMonthlyReset: Bool
     let resetGainBytes: Int64
 
     var id: String { dayID }
@@ -47,9 +55,17 @@ final class DailyUsageStore: ObservableObject {
     func record(totalRemainBytes: Int64, at date: Date = Date()) {
         guard totalRemainBytes >= 0 else { return }
         let id = Self.dayID(date, calendar: calendar)
-        // 值没变就不写盘不刷 UI，5 分钟一次轮询里大多数时候走这里。
-        if let current = snapshots[id], current.includesPackage == true, current.lastRemain == totalRemainBytes { return }
-        snapshots[id] = DaySnapshot(lastRemain: totalRemainBytes, includesPackage: true)
+        if let cur = snapshots[id], cur.includesPackage == true {
+            // 值没变且已有≥2 样本：首末无变化，跳过写盘/UI，一天最多为 1→2 多写一次。
+            if cur.lastRemain == totalRemainBytes, (cur.samples ?? 1) >= 2 { return }
+            snapshots[id] = DaySnapshot(lastRemain: totalRemainBytes, includesPackage: true,
+                                        firstRemain: cur.firstRemain ?? cur.lastRemain,
+                                        samples: (cur.samples ?? 1) + 1)
+        } else {
+            // 新的一天（或旧格式快照）：首快照即日内基线。
+            snapshots[id] = DaySnapshot(lastRemain: totalRemainBytes, includesPackage: true,
+                                        firstRemain: totalRemainBytes, samples: 1)
+        }
         Self.save(snapshots)
     }
 
@@ -59,7 +75,8 @@ final class DailyUsageStore: ObservableObject {
     func usage(for dayID: String) -> DayUsage? {
         guard let cur = snapshots[dayID] else { return nil }
         let prevID = snapshots.keys.filter { $0 < dayID }.max()
-        return Self.makeUsage(dayID: dayID, curRemain: cur.lastRemain,
+        return Self.makeUsage(dayID: dayID, curRemain: cur.lastRemain, curFirstRemain: cur.firstRemain,
+                              samples: cur.samples ?? 1,
                              prevID: prevID, prevRemain: cur.previousRemain(from: prevID.flatMap { snapshots[$0] }),
                              calendar: calendar)
     }
@@ -68,20 +85,36 @@ final class DailyUsageStore: ObservableObject {
     /// 1. 正常：prev=50, cur=48 → 用量 2，非估算；
     /// 2. 缺 3 天：prev=50（3 天前）, cur=44 → 用量 6，isEstimate=true；
     /// 3. 充值：prev=10, cur=60 → 用量 0，isReset=true，resetGain=50；
-    /// 4. 首日：prev=nil → 用量 nil（无基线）。
-    static func makeUsage(dayID: String, curRemain: Int64, prevID: String?, prevRemain: Int64?, calendar: Calendar = .current) -> DayUsage? {
+    /// 4. 首日：prev=nil → 用量 nil（无基线）；
+    /// 5. 跨月：上月基线作废，改用当日首快照(≈新配额)：first=80, cur=79 → 用量 1，
+    ///    isMonthlyReset=true；单快照（samples<2）仍算不出，用量 nil。
+    static func makeUsage(dayID: String, curRemain: Int64, curFirstRemain: Int64? = nil, samples: Int = 1, prevID: String?, prevRemain: Int64?, calendar: Calendar = .current) -> DayUsage? {
         guard let date = Self.date(dayID, calendar: calendar) else { return nil }
         guard let prevID, let prev = prevRemain,
               let prevDate = Self.date(prevID, calendar: calendar)
         else {
-            return DayUsage(dayID: dayID, date: date, usedBytes: nil, isEstimate: false, isReset: false, resetGainBytes: 0)
+            return DayUsage(dayID: dayID, date: date, usedBytes: nil, isEstimate: false, isReset: false, isMonthlyReset: false, resetGainBytes: 0)
+        }
+        // 跨月：配额按月重置，上月基线作废，跨月差值无意义。
+        // 当日首快照≈新配额（开机即查，首快照接近 0 点），日内首-末即为重置日用量；
+        // 当天只采到一个快照时仍算不出，诚实记 nil。
+        // shortcut: 0 点到首快照之间的用量没采到，1 日用量为下限（通常差几十 MB），等 portal 字段摸清后再校准。
+        if String(prevID.prefix(7)) != String(dayID.prefix(7)) {
+            if let first = curFirstRemain, samples >= 2 {
+                let intraday = first - curRemain
+                if intraday < 0 {
+                    return DayUsage(dayID: dayID, date: date, usedBytes: 0, isEstimate: false, isReset: true, isMonthlyReset: true, resetGainBytes: -intraday)
+                }
+                return DayUsage(dayID: dayID, date: date, usedBytes: intraday, isEstimate: false, isReset: false, isMonthlyReset: true, resetGainBytes: 0)
+            }
+            return DayUsage(dayID: dayID, date: date, usedBytes: nil, isEstimate: false, isReset: false, isMonthlyReset: true, resetGainBytes: 0)
         }
         let diff = prev - curRemain
         if diff < 0 {
-            return DayUsage(dayID: dayID, date: date, usedBytes: 0, isEstimate: false, isReset: true, resetGainBytes: -diff)
+            return DayUsage(dayID: dayID, date: date, usedBytes: 0, isEstimate: false, isReset: true, isMonthlyReset: false, resetGainBytes: -diff)
         }
         let gap = calendar.dateComponents([.day], from: calendar.startOfDay(for: prevDate), to: calendar.startOfDay(for: date)).day ?? 1
-        return DayUsage(dayID: dayID, date: date, usedBytes: diff, isEstimate: gap > 1, isReset: false, resetGainBytes: 0)
+        return DayUsage(dayID: dayID, date: date, usedBytes: diff, isEstimate: gap > 1, isReset: false, isMonthlyReset: false, resetGainBytes: 0)
     }
 
     /// 含今天在内的最近 n 天（左老右新），无快照的天用量为 nil
@@ -93,7 +126,7 @@ final class DailyUsageStore: ObservableObject {
             let id = Self.dayID(d, calendar: calendar)
             // 有快照就走 usage()，无快照占位（图表断档）
             if snapshots[id] != nil { return usage(for: id) }
-            return DayUsage(dayID: id, date: d, usedBytes: nil, isEstimate: false, isReset: false, resetGainBytes: 0)
+            return DayUsage(dayID: id, date: d, usedBytes: nil, isEstimate: false, isReset: false, isMonthlyReset: false, resetGainBytes: 0)
         }
     }
 
@@ -107,7 +140,7 @@ final class DailyUsageStore: ObservableObject {
         for id in ids {
             guard let cur = snapshots[id] else { continue }
             // 只有当天 id 合法才推进 prev：坏 key 不配当别人的基线，否则连带毒死后一天。
-            if let u = Self.makeUsage(dayID: id, curRemain: cur.lastRemain, prevID: prevID,
+            if let u = Self.makeUsage(dayID: id, curRemain: cur.lastRemain, curFirstRemain: cur.firstRemain, samples: cur.samples ?? 1, prevID: prevID,
                                       prevRemain: cur.previousRemain(from: previous), calendar: calendar) {
                 usages.append(u)
                 prevID = id
@@ -125,17 +158,25 @@ final class DailyUsageStore: ObservableObject {
     // MARK: - dayID
 
     #if DEBUG
-    /// 四条分支启动即验算，release 零成本。
+    /// 分支启动即验算，release 零成本。覆盖：正常 / 缺天估算 / 月内充值 / 首日无基线 / 跨月单快照 / 跨月日内 / 跨月零用 / 跨月叠充值。
     static func selfCheck() {
         let G: Int64 = 1024 * 1024 * 1024
         let ok = makeUsage(dayID: "2026-11-02", curRemain: 48 * G, prevID: "2026-11-01", prevRemain: 50 * G)
-        assert(ok?.usedBytes == 2 * G && ok?.isEstimate == false && ok?.isReset == false)
+        assert(ok?.usedBytes == 2 * G && ok?.isEstimate == false && ok?.isReset == false && ok?.isMonthlyReset == false)
         let gap = makeUsage(dayID: "2026-11-04", curRemain: 44 * G, prevID: "2026-11-01", prevRemain: 50 * G)
-        assert(gap?.usedBytes == 6 * G && gap?.isEstimate == true)
+        assert(gap?.usedBytes == 6 * G && gap?.isEstimate == true && gap?.isMonthlyReset == false)
         let reset = makeUsage(dayID: "2026-11-02", curRemain: 60 * G, prevID: "2026-11-01", prevRemain: 10 * G)
-        assert(reset?.usedBytes == 0 && reset?.isReset == true && reset?.resetGainBytes == 50 * G)
+        assert(reset?.usedBytes == 0 && reset?.isReset == true && reset?.isMonthlyReset == false && reset?.resetGainBytes == 50 * G)
         let first = makeUsage(dayID: "2026-11-01", curRemain: 50 * G, prevID: nil, prevRemain: nil)
-        assert(first?.usedBytes == nil)
+        assert(first?.usedBytes == nil && first?.isMonthlyReset == false)
+        let crossSingle = makeUsage(dayID: "2026-12-01", curRemain: 79 * G, prevID: "2026-11-30", prevRemain: 20 * G)
+        assert(crossSingle?.usedBytes == nil && crossSingle?.isReset == false && crossSingle?.isMonthlyReset == true)
+        let crossDay = makeUsage(dayID: "2026-12-01", curRemain: 79 * G, curFirstRemain: 80 * G, samples: 12, prevID: "2026-11-30", prevRemain: 20 * G)
+        assert(crossDay?.usedBytes == 1 * G && crossDay?.isReset == false && crossDay?.isMonthlyReset == true)
+        let crossZero = makeUsage(dayID: "2026-12-01", curRemain: 80 * G, curFirstRemain: 80 * G, samples: 5, prevID: "2026-11-30", prevRemain: 20 * G)
+        assert(crossZero?.usedBytes == 0 && crossZero?.isReset == false && crossZero?.isMonthlyReset == true)
+        let crossRecharge = makeUsage(dayID: "2026-12-01", curRemain: 85 * G, curFirstRemain: 79 * G, samples: 4, prevID: "2026-11-30", prevRemain: 20 * G)
+        assert(crossRecharge?.usedBytes == 0 && crossRecharge?.isReset == true && crossRecharge?.isMonthlyReset == true && crossRecharge?.resetGainBytes == 6 * G)
     }
     #endif
 
