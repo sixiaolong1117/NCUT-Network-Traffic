@@ -1,11 +1,14 @@
 import SwiftUI
 import AppKit
+import ServiceManagement
 
 struct ContentView: View {
     @EnvironmentObject var store: TrafficStore
     var onContentSizeChange: () -> Void = {}
     /// 展开的月份：Set<String> 本身就是值语义，@State 足够，不必再包 ObservableObject。
     @State private var expandedMonths = Set<String>()
+    @State private var loginStatus = SMAppService.mainApp.status
+    @State private var loginError: String?
 
     private enum Layout {
         static let panelWidth: CGFloat = 270
@@ -203,8 +206,58 @@ struct ContentView: View {
         return ByteFormat.detail(v)
     }
 
+    private var launchAtLogin: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("登录时自动启动", isOn: Binding(
+                get: { loginStatus == .enabled },
+                set: setLaunchAtLogin
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            if loginStatus == .requiresApproval {
+                Button("在系统设置中允许登录项") {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+                .buttonStyle(.link)
+            } else if let loginError {
+                Text(loginError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // 面板关闭后视图仍会保留，每次重新打开时同步系统设置。
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            loginStatus = SMAppService.mainApp.status
+            loginError = nil
+        }
+        .onChange(of: loginStatus) { onContentSizeChange() }
+        .onChange(of: loginError) { onContentSizeChange() }
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        loginError = nil
+        defer { loginStatus = service.status }
+        do {
+            if enabled {
+                if service.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                } else {
+                    try service.register()
+                }
+            } else {
+                try service.unregister()
+            }
+        } catch {
+            loginError = "无法更改登录项：\(error.localizedDescription)"
+        }
+    }
+
     private var buttons: some View {
         VStack(spacing: 6) {
+            launchAtLogin
             Button(store.isRefreshing ? "刷新中…" : "立即刷新") { store.refresh() }
                 .disabled(store.isRefreshing)
                 .buttonStyle(.link)
