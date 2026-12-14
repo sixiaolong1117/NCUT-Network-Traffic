@@ -29,11 +29,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         statusItem.button?.action = #selector(toggle(_:))
         statusItem.button?.imagePosition = .imageLeading
 
-        panel.contentView = NSHostingView(rootView:
-            ContentView(onContentSizeChange: { [weak self] in self?.resizePanelToFitContent() })
+        // 只读取内容的自然尺寸，不让 SwiftUI 在更新约束时反复修改窗口尺寸上下限。
+        let host = NSHostingView(rootView:
+            ContentView()
                 .environmentObject(store)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .fixedSize()
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { [weak self] size in
+                    // 等 SwiftUI 完成本轮布局后再更新窗口。
+                    DispatchQueue.main.async { self?.fitAndPositionPanel(size) }
+                }
         )
+        host.sizingOptions = [.intrinsicContentSize]
+        panel.contentView = host
         panel.backgroundColor = .clear
         panel.title = "校园网流量"
         panel.isOpaque = false
@@ -47,9 +54,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async {
                 self?.syncButton()
-                // 查询完成（loading → ok）时内容会变高，面板若正开着就跟随自适应，
-                // 否则新数据会被裁掉或留大片空白。
-                self?.resizePanelToFitContent()
             }
         }.store(in: &bag)
         syncButton()
@@ -70,22 +74,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         button.image = icon(named: store.menuIcon)
     }
 
-    private func resizePanelToFitContent() {
-        guard panel.isVisible, let contentView = panel.contentView else { return }
-        contentView.layoutSubtreeIfNeeded()
-        let size = contentView.fittingSize
-        guard size.width > 0, size.height > 0, contentView.frame.size != size else { return }
-        panel.setContentSize(size)
+    private func fitAndPositionPanel(_ size: CGSize) {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
+        let rounded = NSSize(width: ceil(size.width), height: ceil(size.height))
+        if panel.frame.size != rounded { panel.setContentSize(rounded) }
         positionPanel()
     }
 
     @objc private func toggle(_ sender: Any?) {
         if panel.isVisible {
             panel.orderOut(sender)
-        } else {
-            panel.contentView?.layoutSubtreeIfNeeded()
-            if let size = panel.contentView?.fittingSize { panel.setContentSize(size) }
-            positionPanel()
+        } else if let content = panel.contentView {
+            fitAndPositionPanel(content.fittingSize)
             panel.makeKeyAndOrderFront(sender)
         }
     }
@@ -99,10 +99,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             x: min(max(anchor.midX - panel.frame.width / 2, bounds.minX), bounds.maxX - panel.frame.width),
             y: max(bounds.minY, anchor.minY - panel.frame.height - Layout.anchorGap)
         ))
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        if panel.isVisible { positionPanel() }
     }
 
     func windowDidResignKey(_ notification: Notification) {
