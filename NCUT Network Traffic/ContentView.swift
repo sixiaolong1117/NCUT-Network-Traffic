@@ -5,7 +5,8 @@ import ServiceManagement
 struct ContentView: View {
     @EnvironmentObject var store: TrafficStore
     @Environment(\.colorScheme) private var scheme
-    @State private var showingCalendar = false
+    @State private var showingCalendar = true
+    @State private var calendarPage: UsageMonth?
     @State private var loginStatus = SMAppService.mainApp.status
     @State private var loginError: String?
 
@@ -111,46 +112,81 @@ struct ContentView: View {
     }
 
     private var dailySection: some View {
-        let days = store.daily.recentDays(7)
-        return VStack(spacing: 10) {
-            let groups = store.daily.monthlyGroups()
+        Group {
             if showingCalendar {
-                UsageCalendar(groups: groups, accent: accent, close: toggleCalendar)
+                UsageCalendar(groups: store.daily.monthlyGroups(), accent: accent,
+                              page: $calendarPage, showWeek: toggleCalendar)
             } else {
-                HStack {
-                    Text("近 7 日用量").font(.headline).help("根据相邻记录的剩余流量差值计算")
-                    Spacer()
-                    Text("昨日 \(shortUsage(days.dropLast().last))").foregroundStyle(.secondary)
-                    Text("今日 \(shortUsage(days.last))").foregroundStyle(accent).fontWeight(.semibold)
-                }
-                .lineLimit(1).minimumScaleFactor(0.8)
-                if store.daily.snapshots.isEmpty {
-                    Text("首次联网查询后开始记录").foregroundStyle(.secondary).padding(.vertical, 12)
-                } else {
-                    chart(days)
-                    if days.contains(where: \.isEstimate) {
-                        Text("* 估算值包含缺失日期的用量")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    Divider()
-                    Button(action: toggleCalendar) {
-                        HStack {
-                            Label("用量日历", systemImage: "calendar").fontWeight(.medium).foregroundStyle(accent)
-                            Spacer()
-                            let current = UsageMonth(containing: Date())
-                            let records = groups.first { $0.monthID == current.id }?.days ?? []
-                            Text("本月 \(UsageMonth.total(records))").foregroundStyle(.secondary)
-                            Image(systemName: "chevron.down").font(.caption.bold()).foregroundStyle(accent)
-                        }
-                        .frame(height: 24).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                week(store.daily.recentDays(7))
             }
         }
+        // 两页共享内容高度，翻页时保持面板和底部操作的位置。
+        .frame(height: 300)
         .padding(13)
         .background(.white.opacity(scheme == .dark ? 0.07 : 0.66), in: RoundedRectangle(cornerRadius: 15))
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            guard note.object is NSPanel else { return }
+            showingCalendar = true
+            calendarPage = nil
+        }
+    }
+
+    private func week(_ days: [DayUsage]) -> some View {
+        VStack(spacing: 9) {
+            HStack {
+                Label("近 7 日用量", systemImage: "chart.bar.fill").font(.headline)
+                Spacer()
+                if let first = days.first, let last = days.last {
+                    Text("\(dayLabel(first.date)) – \(dayLabel(last.date))")
+                        .foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            .frame(height: 24)
+            HStack(spacing: 8) {
+                metric("今日", days.last, tint: accent)
+                metric("昨日", days.dropLast().last, tint: .secondary)
+            }
+            chart(days)
+            Group {
+                if store.daily.snapshots.isEmpty {
+                    Text("首次联网查询后开始记录")
+                } else if days.contains(where: \.isEstimate) {
+                    Text("* 估算值包含缺失日期的用量")
+                } else {
+                    Text("根据相邻记录的剩余流量差值计算")
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Divider()
+            HStack {
+                Text("近 7 日合计").foregroundStyle(.secondary)
+                Text(UsageMonth.total(days)).fontWeight(.semibold).monospacedDigit()
+                Spacer()
+                Button(action: toggleCalendar) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left").font(.caption.bold())
+                        Text("用量日历")
+                    }
+                    .foregroundStyle(accent).frame(height: 22).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .font(.system(size: 11))
+        }
+    }
+
+    private func metric(_ title: String, _ day: DayUsage?, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(metricValue(day))
+                .font(.system(size: 19, weight: .semibold, design: .rounded))
+                .foregroundStyle(tint)
+                .lineLimit(1).minimumScaleFactor(0.75)
+        }
+        .padding(.horizontal, 11)
+        .frame(maxWidth: .infinity, minHeight: 57, alignment: .leading)
+        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func chart(_ days: [DayUsage]) -> some View {
@@ -179,7 +215,7 @@ struct ContentView: View {
                 .help("\(rowLabel(day)) · \(accessibilityUsage(day))")
             }
         }
-        .frame(height: 86, alignment: .bottom)
+        .frame(maxHeight: .infinity, alignment: .bottom)
     }
 
     private func toggleCalendar() {
@@ -192,11 +228,11 @@ struct ContentView: View {
         return ByteFormat.detail(v)
     }
 
-    private func shortUsage(_ d: DayUsage?) -> String {
+    private func metricValue(_ d: DayUsage?) -> String {
         // 重置日有日内用量就显示用量，单快照算不出才显示“重置”。
         guard let d, let v = d.usedBytes else { return d?.isMonthlyReset == true ? "重置" : "—" }
         if d.isReset { return "充值" }
-        return shortBytes(v) + (d.isEstimate ? "*" : "")
+        return ByteFormat.detail(v) + (d.isEstimate ? "*" : "")
     }
 
     private func topLabel(_ d: DayUsage) -> String {
@@ -214,7 +250,7 @@ struct ContentView: View {
 
     private func barHeight(_ bytes: Int64?, maxBytes: Int64) -> CGFloat {
         guard let bytes, bytes > 0 else { return 3 }
-        return Swift.max(3, 50 * CGFloat(Double(bytes) / Double(maxBytes)))
+        return Swift.max(3, 98 * CGFloat(Double(bytes) / Double(maxBytes)))
     }
 
     private func dayLabel(_ date: Date) -> String {

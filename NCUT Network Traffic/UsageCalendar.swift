@@ -3,8 +3,8 @@ import SwiftUI
 struct UsageCalendar: View {
     let groups: [(monthID: String, days: [DayUsage])]
     let accent: Color
-    let close: () -> Void
-    @State private var page: UsageMonth?
+    @Binding var page: UsageMonth?
+    let showWeek: () -> Void
     @State private var selection: Int?
     @State private var hover: Int?
 
@@ -28,9 +28,7 @@ struct UsageCalendar: View {
         let focus = hover ?? selection ?? today ?? days.keys.max()
         VStack(spacing: 9) {
             HStack(spacing: 6) {
-                Button(action: close) {
-                    Label("用量日历", systemImage: "calendar").font(.headline)
-                }
+                Label("用量日历", systemImage: "calendar").font(.headline)
                 Spacer()
                 pageButton("chevron.left", "上个月") { changePage(month.shifted(-1)) }
                     .disabled(month.id <= (groups.last?.monthID ?? current.id))
@@ -74,17 +72,19 @@ struct UsageCalendar: View {
             .help("从浅到深：0、低于 512 MB、512 MB 至 1 GB、1 至 2 GB、2 至 4 GB、4 GB 以上。空心表示用量未知。")
             Divider()
             HStack {
-                if let focus {
+                if groups.isEmpty {
+                    Text("首次联网查询后开始记录").foregroundStyle(.secondary)
+                } else if let focus {
                     Text("\(focus) 日 · \(detail(days[focus]))")
                         .lineLimit(1).minimumScaleFactor(0.78)
                 } else {
                     Text("本月暂无记录").foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 3)
-                Button(action: close) {
+                Button(action: showWeek) {
                     HStack(spacing: 4) {
-                        Text("收起")
-                        Image(systemName: "chevron.up").font(.caption.bold())
+                        Text("近 7 日")
+                        Image(systemName: "chevron.right").font(.caption.bold())
                     }
                     .foregroundStyle(accent).frame(height: 22).contentShape(Rectangle())
                 }
